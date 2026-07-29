@@ -27,14 +27,21 @@ import edu.umd.cs.findbugs.ba.CFGBuilderException;
 import edu.umd.cs.findbugs.ba.ClassContext;
 import edu.umd.cs.findbugs.ba.DataflowAnalysisException;
 import edu.umd.cs.findbugs.ba.LockDataflow;
+import edu.umd.cs.findbugs.ba.Location;
 import edu.umd.cs.findbugs.ba.XField;
 import edu.umd.cs.findbugs.ba.XMethod;
 import edu.umd.cs.findbugs.bcel.OpcodeStackDetector;
+import edu.umd.cs.findbugs.classfile.ClassDescriptor;
 import edu.umd.cs.findbugs.util.ClassName;
 import edu.umd.cs.findbugs.util.MultiThreadedCodeIdentifierUtils;
+import edu.umd.cs.findbugs.util.NestedAccessUtil;
 import org.apache.bcel.Const;
+import org.apache.bcel.classfile.Field;
 import org.apache.bcel.classfile.JavaClass;
 import org.apache.bcel.classfile.Method;
+import org.apache.bcel.generic.ConstantPoolGen;
+import org.apache.bcel.generic.FieldInstruction;
+import org.apache.bcel.generic.Instruction;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -51,6 +58,8 @@ public class SharedVariableAtomicityDetector extends OpcodeStackDetector {
     private final Map<XMethod, Set<XField>> readFieldsByMethods = new HashMap<>();
     private final Set<XField> relevantFields = new HashSet<>();
     private final Map<XMethod, Set<XMethod>> nonSyncedMethodCallsByCallingMethods = new HashMap<>();
+    private final Set<ClassDescriptor> multithreadedHostClasses = new HashSet<>();
+    private final Map<XField, Boolean> fieldsReadFromHostMethods = new HashMap<>();
 
     private static final Set<Short> readOpCodes = Set.of(Const.GETFIELD, Const.GETSTATIC,
             Const.ALOAD, Const.ALOAD_0, Const.ALOAD_1, Const.ALOAD_2, Const.ALOAD_3,
@@ -88,13 +97,38 @@ public class SharedVariableAtomicityDetector extends OpcodeStackDetector {
 
     @Override
     public void visitClassContext(ClassContext classContext) {
-        if (MultiThreadedCodeIdentifierUtils.isPartOfMultiThreadedCode(classContext)
-                && !MultiThreadedCodeIdentifierUtils.isNotThreadSafe(classContext)) {
+        multithreadedHostClasses.clear();
+        boolean isPartOfMultiThreadedCode = MultiThreadedCodeIdentifierUtils.isPartOfMultiThreadedCode(classContext);
+        if (hasOuterInstanceReference(classContext.getJavaClass())) {
+            try {
+                for (JavaClass hostClass : NestedAccessUtil.getHostClasses(classContext.getJavaClass())) {
+                    ClassContext hostClassContext = AnalysisContext.currentAnalysisContext().getClassContext(hostClass);
+                    if (MultiThreadedCodeIdentifierUtils.isPartOfMultiThreadedCode(hostClassContext)
+                            && !MultiThreadedCodeIdentifierUtils.isNotThreadSafe(hostClassContext)) {
+                        multithreadedHostClasses.add(hostClassContext.getClassDescriptor());
+                        isPartOfMultiThreadedCode = true;
+                    }
+                }
+            } catch (ClassNotFoundException e) {
+                AnalysisContext.reportMissingClass(e);
+            }
+        }
+
+        if (isPartOfMultiThreadedCode && !MultiThreadedCodeIdentifierUtils.isNotThreadSafe(classContext)) {
             currentMethod = null;
             currentCFG = null;
             currentLockDataFlow = null;
             super.visitClassContext(classContext);
         }
+    }
+
+    private boolean hasOuterInstanceReference(JavaClass javaClass) {
+        for (Field field : javaClass.getFields()) {
+            if (field.isSynthetic() && field.getName().startsWith("this$")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -126,6 +160,8 @@ public class SharedVariableAtomicityDetector extends OpcodeStackDetector {
         readFieldsByMethods.clear();
         hadOperation = false;
         nonSyncedMethodCallsByCallingMethods.clear();
+        multithreadedHostClasses.clear();
+        fieldsReadFromHostMethods.clear();
     }
 
     @Override
@@ -161,9 +197,26 @@ public class SharedVariableAtomicityDetector extends OpcodeStackDetector {
     }
 
     private void addNonFinalFieldsOfClass(XField field, XMethod method, Map<XMethod, Set<XField>> map) {
-        if (field != null && !field.isFinal() && !field.isSynthetic() && field.getClassDescriptor().equals(method.getClassDescriptor())) {
+        if (field != null && !field.isFinal() && !field.isSynthetic() && isFieldOfCurrentOrHostClass(field, method)) {
             map.computeIfAbsent(method, k -> new HashSet<>()).add(field);
         }
+    }
+
+    private boolean isFieldOfCurrentOrHostClass(XField field, XMethod method) {
+        return field.getClassDescriptor().equals(method.getClassDescriptor())
+                || multithreadedHostClasses.contains(field.getClassDescriptor());
+    }
+
+    private boolean isThisOrOuterThis(XField field) {
+        if (stack.getStackItem(1).getRegisterNumber() == 0) {
+            return true;
+        }
+
+        XField sourceField = stack.getStackItem(1).getXField();
+        return sourceField != null
+                && sourceField.isSynthetic()
+                && sourceField.getName().startsWith("this$")
+                && field.getClassDescriptor().getSignature().equals(stack.getStackItem(1).getSignature());
     }
 
     private boolean hasNonSyncedNonPrivateCallToMethod(XMethod method, Set<XMethod> visitedMethods) {
@@ -186,10 +239,53 @@ public class SharedVariableAtomicityDetector extends OpcodeStackDetector {
     }
 
     private boolean mapContainsFieldWithOtherMethod(XField field, XMethod method, Map<XMethod, Set<XField>> map) {
-        return map.entrySet().stream()
+        boolean fieldReadInCurrentClass = map.entrySet().stream()
                 .filter(entry -> entry.getValue().contains(field) && entry.getKey() != method)
                 .map(Map.Entry::getKey) // other methods containing the field
                 .anyMatch(m -> hasNonSyncedNonPrivateCallToMethod(m, new HashSet<>()));
+        return fieldReadInCurrentClass || fieldsReadFromHostMethods.computeIfAbsent(field, this::isReadFromNonSynchronizedHostMethod);
+    }
+
+    private boolean isReadFromNonSynchronizedHostMethod(XField field) {
+        if (!multithreadedHostClasses.contains(field.getClassDescriptor())) {
+            return false;
+        }
+
+        try {
+            JavaClass hostClass = AnalysisContext.currentAnalysisContext().lookupClass(field.getClassName());
+            ClassContext hostClassContext = AnalysisContext.currentAnalysisContext().getClassContext(hostClass);
+            ConstantPoolGen constantPool = hostClassContext.getConstantPoolGen();
+            for (Method method : hostClass.getMethods()) {
+                if (method.getCode() == null || method.isPrivate() || method.isSynchronized()
+                        || Const.CONSTRUCTOR_NAME.equals(method.getName())
+                        || Const.STATIC_INITIALIZER_NAME.equals(method.getName())) {
+                    continue;
+                }
+
+                CFG cfg = hostClassContext.getCFG(method);
+                LockDataflow lockDataflow = hostClassContext.getLockDataflow(method);
+                for (Location location : cfg.orderedLocations()) {
+                    Instruction instruction = location.getHandle().getInstruction();
+                    if ((instruction.getOpcode() == Const.GETFIELD || instruction.getOpcode() == Const.GETSTATIC)
+                            && instruction instanceof FieldInstruction) {
+                        FieldInstruction fieldInstruction = (FieldInstruction) instruction;
+                        boolean isTargetField = field.getClassName().equals(fieldInstruction.getClassName(constantPool))
+                                && field.getName().equals(fieldInstruction.getFieldName(constantPool))
+                                && field.getSignature().equals(fieldInstruction.getSignature(constantPool));
+                        if (isTargetField && !MultiThreadedCodeIdentifierUtils.isLocked(
+                                method, cfg, lockDataflow, location.getHandle().getPosition())) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (ClassNotFoundException e) {
+            AnalysisContext.reportMissingClass(e);
+        } catch (CFGBuilderException | DataflowAnalysisException e) {
+            AnalysisContext.logError("There was an error while SharedVariableAtomicityDetector analyzed "
+                    + field.getClassName(), e);
+        }
+        return false;
     }
 
     private void checkAndReportBug(int seen, XMethod method) {
@@ -201,8 +297,8 @@ public class SharedVariableAtomicityDetector extends OpcodeStackDetector {
         } else if (seen == Const.PUTFIELD || seen == Const.PUTSTATIC) {
             XField field = getXFieldOperand();
             if (field != null && !field.isFinal() && !field.isSynthetic()
-                    && (seen == Const.PUTSTATIC || stack.getStackItem(1).getRegisterNumber() == 0)
-                    && field.getClassDescriptor().equals(method.getClassDescriptor())
+                    && (seen == Const.PUTSTATIC || isThisOrOuterThis(field))
+                    && isFieldOfCurrentOrHostClass(field, method)
                     && hasNonSyncedNonPrivateCallToMethod(method, new HashSet<>())) {
                 boolean fieldReadInOtherMethod = mapContainsFieldWithOtherMethod(field, method, readFieldsByMethods);
                 if (fieldReadInOtherMethod) {

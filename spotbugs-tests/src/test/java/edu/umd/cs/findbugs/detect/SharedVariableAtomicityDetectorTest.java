@@ -465,6 +465,20 @@ class SharedVariableAtomicityDetectorTest extends AbstractIntegrationTest {
         assertBugInMethodAtLine(OPS_BUG, "AdditionOnSharedVariable", "toggle", 7);
     }
 
+    @Test
+    void bugForCompoundOperationOnOuterFieldFromInnerClass() {
+        performAnalysis(
+                "ghIssues/Issue4137.class",
+                "ghIssues/Issue4137$UnsafeIncrement.class",
+                "ghIssues/Issue4137$SynchronizedIncrement.class",
+                "ghIssues/Issue4137NonThreadedHost.class",
+                "ghIssues/Issue4137NonThreadedHost$Increment.class");
+        assertBugTypeCount(PRIMITIVE_BUG, 0);
+        assertBugTypeCount(WRITE_64BIT_BUG, 0);
+        assertBugTypeCount(OPS_BUG, 1);
+        assertBugInMethodAtLine(OPS_BUG, "Issue4137$UnsafeIncrement", "increment", 13);
+    }
+
     // num = -num
     @Test
     void bugForNegateDependingOnPrevValue() {
