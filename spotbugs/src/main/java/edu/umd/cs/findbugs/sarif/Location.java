@@ -157,7 +157,6 @@ class Location {
                 String pathWithoutLine = path.contains(":") ? path.split(":")[0] : path;
                 return Optional.of(new ArtifactLocation(new URI(pathWithoutLine), null));
             } catch (URISyntaxException e) {
-                e.printStackTrace();
                 return Optional.empty();
             }
         }

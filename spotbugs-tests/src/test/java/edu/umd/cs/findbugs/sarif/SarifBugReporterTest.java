@@ -8,11 +8,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -459,6 +462,32 @@ class SarifBugReporterTest {
         assertThat(invocation.get("exitCode").getAsInt(), is(1));
         assertThat(invocation.get("exitCodeDescription").getAsString(), is("BUGS FOUND"));
         assertThat(invocation.get("executionSuccessful").getAsBoolean(), is(true));
+    }
+
+    @Test
+    void testUnknownSourceFileDoesNotWriteToStandardError() {
+        BugPattern bugPattern = new BugPattern("TYPE", "abbrev", "category", false, "shortDescription",
+                "longDescription", "detailText", "https://example.com/help.html", 0);
+        DetectorFactoryCollection.instance().registerBugPattern(bugPattern);
+
+        ByteArrayOutputStream standardError = new ByteArrayOutputStream();
+        PrintStream originalStandardError = System.err;
+        try {
+            System.setErr(new PrintStream(standardError, false, StandardCharsets.UTF_8));
+            reporter.reportBug(new BugInstance(bugPattern.getType(), 0).addClass("org/hsqldb/lib/<Unknown>"));
+            reporter.finish();
+        } finally {
+            System.setErr(originalStandardError);
+        }
+
+        assertThat(standardError.toString(StandardCharsets.UTF_8), is(""));
+
+        JsonObject run = new Gson().fromJson(writer.toString(), JsonObject.class)
+                .getAsJsonArray("runs").get(0).getAsJsonObject();
+        JsonObject result = run.getAsJsonArray("results").get(0).getAsJsonObject();
+        JsonObject location = result.getAsJsonArray("locations").get(0).getAsJsonObject();
+        assertFalse(location.has("physicalLocation"));
+        assertThat(location.getAsJsonArray("logicalLocations").size(), is(1));
     }
 
     Optional<String> takeFirstKey(JsonObject object) {
