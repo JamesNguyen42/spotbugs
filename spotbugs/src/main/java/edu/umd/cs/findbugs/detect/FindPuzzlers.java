@@ -85,6 +85,7 @@ public class FindPuzzlers extends OpcodeStackDetector {
         resetIMulCastLong();
         imul_distance = 10000;
         ternaryConversionState = 0;
+        integerIncrementBoxingState = 0;
         becameTop = -1;
         super.visit(obj);
         bugAccumulator.reportAccumulatedBugs();
@@ -109,6 +110,8 @@ public class FindPuzzlers extends OpcodeStackDetector {
     boolean shiftOfNonnegativeValue;
 
     int ternaryConversionState = 0;
+
+    int integerIncrementBoxingState = 0;
 
     int badlyComputingOddState;
 
@@ -598,6 +601,29 @@ public class FindPuzzlers extends OpcodeStackDetector {
         }
 
         if (isTigerOrHigher) {
+            if (seen == Const.INVOKEVIRTUAL
+                    && "java/lang/Integer".equals(getClassConstantOperand())
+                    && "intValue".equals(getNameConstantOperand())
+                    && "()I".equals(getSigConstantOperand())) {
+                integerIncrementBoxingState = 1;
+            } else if (integerIncrementBoxingState == 1 && seen == Const.ICONST_1) {
+                integerIncrementBoxingState = 2;
+            } else if (integerIncrementBoxingState == 2 && (seen == Const.IADD || seen == Const.ISUB)) {
+                integerIncrementBoxingState = 3;
+            } else if (integerIncrementBoxingState == 3
+                    && seen == Const.INVOKESTATIC
+                    && "java/lang/Integer".equals(getClassConstantOperand())
+                    && "valueOf".equals(getNameConstantOperand())
+                    && "(I)Ljava/lang/Integer;".equals(getSigConstantOperand())) {
+                bugAccumulator.accumulateBug(
+                        new BugInstance(this, "BX_UNBOXING_IMMEDIATELY_REBOXED", NORMAL_PRIORITY).addClassAndMethod(this)
+                                .addCalledMethod(this),
+                        this);
+                integerIncrementBoxingState = 0;
+            } else {
+                integerIncrementBoxingState = 0;
+            }
+
             if (previousMethodInvocation != null && prevOpCode == Const.INVOKEVIRTUAL && seen == Const.INVOKESTATIC) {
                 String classNameForPreviousMethod = previousMethodInvocation.getClassName();
                 String classNameForThisMethod = ClassName.toDottedClassName(getClassConstantOperand());
