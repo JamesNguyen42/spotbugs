@@ -43,6 +43,7 @@ import edu.umd.cs.findbugs.filter.CompoundMatcher;
 import edu.umd.cs.findbugs.filter.ConfidenceMatcher;
 import edu.umd.cs.findbugs.filter.FieldMatcher;
 import edu.umd.cs.findbugs.filter.Filter;
+import edu.umd.cs.findbugs.filter.FilterException;
 import edu.umd.cs.findbugs.filter.FirstVersionMatcher;
 import edu.umd.cs.findbugs.filter.LastVersionMatcher;
 import edu.umd.cs.findbugs.filter.LocalMatcher;
@@ -472,6 +473,10 @@ public class SAXBugCollectionHandler extends DefaultHandler {
             addMatcher(new RankMatcher(getRequiredAttribute(attributes, "value", qName)));
         } else if ("Package".equals(qName)) {
             String pName = getRequiredAttribute(attributes, "name", qName);
+            if (!pName.startsWith("~") && pName.contains(".*")) {
+                throw new FilterException("Package name '" + pName
+                        + "' contains a regular expression but does not start with '~'");
+            }
             pName = pName.startsWith("~") ? pName : "~" + pName.replace(".", "\\.");
             addMatcher(new ClassMatcher(pName + "\\.[^.]+"));
         } else if ("Method".equals(qName)) {
