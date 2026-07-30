@@ -136,6 +136,11 @@ public class FindUninitializedGet extends BytecodeScanningDetector implements St
             return;
         }
 
+        if (thisOnTOS && seen == Const.DUP) {
+            // Compound field assignments duplicate "this" before reading the field.
+            return;
+        }
+
         if (seen == Const.PUTFIELD && getClassConstantOperand().equals(getClassName())) {
             initializedFields.add(FieldAnnotation.fromReferencedField(this));
         } else if (thisOnTOS && seen == Const.GETFIELD && getClassConstantOperand().equals(getClassName())) {
